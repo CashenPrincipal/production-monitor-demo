@@ -6,7 +6,7 @@
 </style>
 <header><nav><div><strong>Production monitor</strong> <span class="tag">SIMULATION</span><small id="clock"></small></div><button onclick="configure()">Settings & targets</button></nav></header>
 <main>
-<div class="row" id="status"><span id="site">● Website checking</span><span>○ ESP32 disconnected</span><span>○ SCADA disconnected</span><small id="checked"></small></div>
+<div class="row" id="status"><span id="site">● Website checking</span><span id="device">○ ESP32 disconnected</span><button id="usb">Connect USB</button><span>○ SCADA disconnected</span><small id="checked"></small></div>
 <div class="row"><h2 id="shift"></h2><small>Simulated data only · Updates every 10 seconds</small></div>
 <div class="cards" id="cards" style="margin-top:14px"></div>
 <section><div class="row"><h2>Line output</h2><small>Select a line for its product breakdown</small></div><div class="scroll"><table id="lines"></table></div><div id="detail"></div></section>
@@ -34,7 +34,7 @@ function sample(t,i){
 }
 let rows=[],historyRows=[]
 function render(){
- const end=Math.floor(Date.now()/10000),start=shiftStart(end*10000)/10000
+ const end=device?.tick??Math.floor(Date.now()/10000),start=shiftStart(end*10000)/10000
  const ids=range(cfg.count),selected=Number(el('filter').value),span=Number(el('period').value)*360
  rows=ids.map(i=>({parts:[{kg:0,c:0},{kg:0,c:0}],now:sample(end,i)}))
  historyRows=[]
@@ -46,6 +46,7 @@ function render(){
  bins[Math.floor((t-end+span-1)*120/span)][p]+=kg*360*120/span
  historyRows.push([new Date(t*10000).toISOString(),i+1,p+1,kg,cartons])
  }}
+ if(device&&device.start===start)rows=device.lines.slice(0,cfg.count).map(([p,kg,a,b,c,d])=>({now:{p,kg},parts:[{kg:a,c:b},{kg:c,c:d}]}))
  let total=0,c=0,rate=0,target=0
  const showKg=cfg.unit!=='Cartons',showC=cfg.unit!=='kg'
  el('lines').innerHTML='<tr><th>Line</th><th>Active product</th>'+(showKg?'<th>Shift kg</th>':'')+(showC?'<th>Cartons</th>':'')+'<th>kg/h</th><th>Target kg</th></tr>'+rows.map(({parts,now},i)=>{
@@ -104,5 +105,58 @@ async function check(){
  el('checked').textContent='Website checked '+new Date().toLocaleTimeString()
 }
 el('filter').onchange=el('period').onchange=render
+const localBoard=typeof BOARD_HOSTED!=='undefined'
+let port,reader,writer,device,lastSeen=0,busy=false
+const linkState=(s,ok=false)=>{
+ el('device').textContent=s
+ el('device').style.color=ok?'#00776d':'#845012'
+}
+function accept(line){
+ if(line==='PM:WAIT'){linkState('Approve USB on touchscreen');return}
+ if(!line.startsWith('PM:{'))return
+ const v=JSON.parse(line.slice(3))
+ if(!Array.isArray(v.lines)||v.lines.length!==5||Math.abs(v.tick*10000-Date.now())>25000)return
+ device=v;lastSeen=Date.now()
+ linkState('● ESP32 connected · '+(localBoard?'Wi-Fi':'USB'),true);render()
+}
+async function poll(){
+ if(device&&Date.now()-lastSeen>12000){device=null;linkState('ESP32 stale · browser simulation');render()}
+ if(busy||(!writer&&!localBoard))return
+ busy=true
+ try{
+ const t=Math.floor(Date.now()/10000),start=shiftStart(t*10000)/10000
+ if(localBoard){
+ const r=await fetch('/snapshot?t='+t+'&s='+start,{cache:'no-store',signal:AbortSignal.timeout(4500)})
+ if(r.ok)accept(await r.text())
+ }else await writer.write(new TextEncoder().encode('PM '+t+' '+start+'\n'))
+ }catch{linkState('ESP32 not responding')}finally{busy=false}
+}
+async function serialConnect(){
+ if(reader){await reader.cancel();return}
+ if(!navigator.serial)return alert('Use desktop Chrome or Edge with the ESP32 connected via USB.')
+ const btn=el('usb');btn.disabled=true
+ try{
+ port=await navigator.serial.requestPort({filters:[{usbVendorId:0x303a,usbProductId:0x1001}]})
+ await port.open({baudRate:115200})
+ await port.setSignals({dataTerminalReady:true})
+ writer=port.writable.getWriter();reader=port.readable.getReader()
+ btn.textContent='Disconnect USB';btn.disabled=false;linkState('Waiting for ESP32');poll()
+ let buf='',decoder=new TextDecoder()
+ while(true){
+ const {value,done}=await reader.read();if(done)break
+ const lines=(buf+decoder.decode(value,{stream:true})).split('\n')
+ buf=lines.pop().slice(-2048)
+ for(const l of lines)accept(l.trim())
+ }
+ }catch(e){if(e.name!=='NotFoundError')alert(e.message)}
+ finally{
+ reader?.releaseLock();writer?.releaseLock();reader=writer=null
+ try{await port?.close()}catch{}
+ port=null;device=null;btn.disabled=false;btn.textContent='Connect USB';linkState('○ ESP32 disconnected');render()
+ }}
+el('usb').hidden=localBoard
+el('usb').onclick=serialConnect
+setInterval(poll,3000);poll()
+
 resetFilter();setInterval(render,10000);check();setInterval(check,15000);window.onresize=render;window.ononline=window.onoffline=check
 </script></html>
