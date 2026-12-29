@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Production monitor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef3f6;color:#132f40;font:15px system-ui;font-variant-numeric:tabular-nums}header{background:#102e40;color:white}main,nav{max-width:1130px;margin:auto;padding:20px}nav,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}strong{font-size:19px}small,label{display:block;color:#526a79;font-size:13px}nav small{color:#bed2dc}button,select,input{font:inherit;color:inherit;border:1px solid #c5d3db;border-radius:8px;padding:10px;background:white;max-width:100%}button{cursor:pointer;color:#075c60;font-weight:600}button:hover{background:#d8f2ef}.primary{background:#086c67;color:white}.primary:hover{background:#06514e}section,article,dialog{background:white;border:1px solid #dce5ea;border-radius:14px;padding:18px;margin:14px 0}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}article{margin:0}b{display:block;font-size:clamp(19px,3vw,31px);margin-top:6px}h2{font-size:18px;margin:0}table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}td,th{padding:12px 8px;border-bottom:1px solid #edf1f4}th{font-size:13px;color:#536e7c}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}.scroll{overflow:auto}progress{display:block;width:100%;height:7px;accent-color:#07867c}.tag{background:#ffe7ad;color:#734300;border-radius:6px;font:bold 12px system-ui;padding:5px 8px}.leg{color:#00776d}.breast{color:#435ac4}dialog{margin:auto;width:min(580px,95vw);max-height:90vh}dialog::backdrop{background:#102e4088}input{width:100%}label{flex:1;min-width:80px;margin:6px 0}canvas{width:100%;height:190px}#status{font-size:13px;margin-bottom:18px}#status span{font-weight:600} @media(max-width:760px){.cards{grid-template-columns:1fr 1fr}main,nav,section,article{padding:12px}td,th{padding:9px 5px}body{font-size:14px}}
+</style>
+<header><nav><div><strong>Production monitor</strong> <span class="tag">SIMULATION</span><small id="clock"></small></div><button onclick="configure()">Settings & targets</button></nav></header>
+<main>
+<div class="row" id="status"><span id="site">● Website checking</span><span>○ ESP32 disconnected</span><span>○ SCADA disconnected</span><small id="checked"></small></div>
+<div class="row"><h2 id="shift"></h2><small>Simulated data only · Updates every 10 seconds</small></div>
+<div class="cards" id="cards" style="margin-top:14px"></div>
+<section><div class="row"><h2>Line output</h2><small>Select a line for its product breakdown</small></div><div class="scroll"><table id="lines"></table></div><div id="detail"></div></section>
+<section><div class="row"><h2>Production rate · kg/h</h2><div><select id="filter" aria-label="Line"></select> <select id="period" aria-label="History duration"><option value="1">1 hour</option><option value="4">4 hours</option><option value="8">8 hours</option><option value="24" selected>24 hours</option></select></div></div>
+<p id="legend"></p><canvas id="chart"></canvas><div class="row"><small>Average kg/h per interval · NZ local time</small><button onclick="downloadCSV()">Export CSV</button></div></section>
+<small>Demo settings are saved on this browser only. Use simulated values.</small>
+</main>
+<dialog id="settings"><form id="form"><h2>Demo settings</h2><p>Targets apply per product, per line, per shift. Changes recalculate the simulation.</p><div id="fields"></div><p class="row"><button type="button" onclick="settings.close()">Cancel</button><button class="primary">Save settings</button></p></form></dialog>
+<script>
+const el=id=>document.getElementById(id),fmt=n=>n.toLocaleString('en-NZ',{maximumFractionDigits:1}),esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')
+const range=n=>Array.from({length:n},(_,i)=>i)
+let cfg=JSON.parse(localStorage.getItem('plantDemo1')||'null')||{count:5,products:['Chicken legs','Chicken breasts'],starts:'06:00, 14:00, 22:00',unit:'Both',lines:range(5).map(i=>['Line '+(i+1),2400,2800])}
+const nz=new Intl.DateTimeFormat('en-GB',{timeZone:'Pacific/Auckland',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+function shiftStart(t){
+ const starts=cfg.starts.split(',').map(s=>s.trim())
+ let m=Math.floor(t/60000)*60000
+ for(let i=0;i<1560;i++,m-=60000)if(starts.includes(nz.format(m)))return m
+ throw Error('Invalid shift')
+}
+// Each tick represents ten seconds. Product changes are staggered across lines.
+function sample(t,i){
+ const p=Math.floor((t+i*127)/540)%2
+ const kg=+(1.35+i*.09+p*.38+.32*Math.sin(t/73+i)+.16*Math.cos(t/18)).toFixed(2)
+ return {p,kg,cartons:(t+i)%6===0?1:0}
+}
+let rows=[],historyRows=[]
+function render(){
+ const end=Math.floor(Date.now()/10000),start=shiftStart(end*10000)/10000
+ const ids=range(cfg.count),selected=Number(el('filter').value),span=Number(el('period').value)*360
+ rows=ids.map(i=>({parts:[{kg:0,c:0},{kg:0,c:0}],now:sample(end,i)}))
+ historyRows=[]
+ const bins=range(120).map(()=>[0,0])
+ for(let t=Math.min(start,end-span+1);t<=end;t++)for(const i of ids){
+ const {p,kg,cartons}=sample(t,i)
+ if(t>=start){const a=rows[i].parts[p];a.kg+=kg;a.c+=cartons}
+ if(t>end-span&&(selected===-1||selected===i)){
+ bins[Math.floor((t-end+span-1)*120/span)][p]+=kg*360*120/span
+ historyRows.push([new Date(t*10000).toISOString(),i+1,p+1,kg,cartons])
+ }}
+ let total=0,c=0,rate=0,target=0
+ const showKg=cfg.unit!=='Cartons',showC=cfg.unit!=='kg'
+ el('lines').innerHTML='<tr><th>Line</th><th>Active product</th>'+(showKg?'<th>Shift kg</th>':'')+(showC?'<th>Cartons</th>':'')+'<th>kg/h</th><th>Target kg</th></tr>'+rows.map(({parts,now},i)=>{
+ const [name,a,b]=cfg.lines[i],k=parts[0].kg+parts[1].kg,n=parts[0].c+parts[1].c
+ total+=k;c+=n;rate+=now.kg*360;target+=a+b
+ return '<tr><td><button onclick="choose('+i+')">'+esc(name)+'</button></td><td class="'+(now.p?'breast':'leg')+'">'+esc(cfg.products[now.p])+'</td>'+(showKg?'<td>'+fmt(k)+'</td>':'')+(showC?'<td>'+n+'</td>':'')+'<td>'+fmt(now.kg*360)+'</td><td>'+fmt(a+b)+'<progress max="'+(a+b)+'" value="'+k+'"></progress></td></tr>'
+ }).join('')
+ el('cards').innerHTML=[['Shift kg',total],['Cartons',c],['Current kg/h',rate],['Shift target',fmt(total/target*100)+'%']].map(([label,v])=>'<article><small>'+label+'</small><b>'+(typeof v==='number'?fmt(v):v)+'</b></article>').join('')
+ el('clock').textContent='New Zealand · '+nz.format(end*10000)
+ el('shift').textContent='Shift from '+nz.format(start*10000)
+ el('detail').innerHTML=selected<0?'':'<p><strong>'+esc(cfg.lines[selected][0])+'</strong></p>'+rows[selected].parts.map((x,p)=>'<p>'+esc(cfg.products[p])+' · '+fmt(x.kg)+' / '+fmt(cfg.lines[selected][p+1])+' kg · '+x.c+' cartons</p>').join('')
+ el('legend').innerHTML=cfg.products.map((s,p)=>'<span class="'+(p?'breast':'leg')+'">● '+esc(s)+'</span>').join(' &nbsp; ')
+ draw(bins,end,span)
+}
+function draw(bins,end,span){
+ const canvas=el('chart'),w=canvas.clientWidth,h=190,d=devicePixelRatio
+ canvas.width=w*d;canvas.height=h*d
+ const ctx=canvas.getContext('2d');ctx.scale(d,d);ctx.font='12px system-ui';ctx.fillStyle='#526a79'
+ const max=Math.ceil(Math.max(...bins.flat())/400)*400
+ for(let j=0;j<=4;j++){
+ const y=158-j*36,x=42+(w-64)*j/4
+ ctx.fillText(max*j/4,0,y+4);ctx.fillRect(42,y,w-64,.25)
+ ctx.fillText(nz.format((end-span+span*j/4)*10000),x-16,184)
+ }
+ for(let p=0;p<2;p++){
+ ctx.beginPath();ctx.strokeStyle=p?'#435ac4':'#008779';ctx.lineWidth=2
+ bins.forEach((v,j)=>ctx.lineTo(42+(w-64)*j/119,158-144*v[p]/max));ctx.stroke()
+ }}
+function choose(i){el('filter').value=i;render()}
+function resetFilter(){
+ el('filter').innerHTML='<option value="-1">All lines</option>'+range(cfg.count).map(i=>'<option value="'+i+'">'+esc(cfg.lines[i][0])+'</option>').join('');render()
+}
+function configure(){
+ const field=(label,id,v,num=false)=>'<label>'+label+'<input required id="'+id+'" value="'+esc(v)+'" '+(num?'type="number" min="0.1" step="0.1"':'maxlength="48" pattern=".*\\S.*"')+'></label>'
+ el('fields').innerHTML='<div class="row"><label>Active lines <select id="count">'+[1,2,3,4,5].map(n=>'<option>'+n+'</option>').join('')+'</select></label><label>Line columns <select id="unit"><option>Both</option><option>kg</option><option>Cartons</option></select></label></div>'+field('Shift starts in NZ time, separated by commas','starts',cfg.starts)+'<div class="row">'+cfg.products.map((s,p)=>field('Product '+(p+1),'p'+p,s)).join('')+'</div>'+cfg.lines.map(([name,a,b],i)=>'<div class="row">'+field('Line name','n'+i,name)+field('Product 1 kg','a'+i,a,true)+field('Product 2 kg','b'+i,b,true)+'</div>').join('')
+ el('count').value=cfg.count;el('unit').value=cfg.unit;el('settings').showModal()
+}
+el('form').onsubmit=e=>{
+ e.preventDefault()
+ const val=id=>el(id).value.trim()
+ if(!val('starts').split(',').every(s=>/^([01]\d|2[0-3]):[0-5]\d$/.test(s.trim())))return alert('Use 24-hour times such as 06:00, 18:00')
+ cfg={count:+val('count'),unit:val('unit'),products:[val('p0'),val('p1')],starts:val('starts'),lines:range(5).map(i=>[val('n'+i),+val('a'+i),+val('b'+i)])}
+ localStorage.setItem('plantDemo1',JSON.stringify(cfg));el('settings').close();resetFilter()
+}
+function downloadCSV(){
+ const link=document.createElement('a')
+ link.href=URL.createObjectURL(new Blob(['UTC,line_id,product_id,kg_increment,carton_increment\n'+historyRows.map(r=>r.join(',')).join('\n')],{type:'text/csv'}))
+ link.download='simulation.csv';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),2000)
+}
+async function check(){
+ const site=el('site')
+ if(location.protocol==='file:'){site.textContent='● Local preview';return}
+ let ok=false
+ try{ok=(await fetch('./index.html',{method:'HEAD',cache:'no-store',signal:AbortSignal.timeout(4500)})).ok}catch{}
+ site.textContent=ok?'● Website connected':'● Website unreachable';site.style.color=ok?'#00776d':'#b74121'
+ el('checked').textContent='Website checked '+new Date().toLocaleTimeString()
+}
+el('filter').onchange=el('period').onchange=render
+resetFilter();setInterval(render,10000);check();setInterval(check,15000);window.onresize=render;window.ononline=window.onoffline=check
+</script></html>
